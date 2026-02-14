@@ -5,9 +5,35 @@ import mongoose from 'mongoose'
 const app = express()
 const port = process.env.PORT || 4000
 const mongoUri = process.env.MONGODB_URI || 'mongodb://localhost:27017/om-wiz'
+const isoDatePattern = /^\d{4}-\d{2}-\d{2}$/
+
+const parseIsoDateUtc = (isoDate) => {
+  const [year, month, day] = String(isoDate).split('-').map(Number)
+  return new Date(Date.UTC(year, month - 1, day))
+}
+
+const formatDateUtcToIso = (date) => {
+  const year = date.getUTCFullYear()
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0')
+  const day = String(date.getUTCDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+const getIsoDateList = (startDate, endDate) => {
+  const dates = []
+  const cursor = parseIsoDateUtc(startDate)
+  const finalDate = parseIsoDateUtc(endDate)
+
+  while (cursor <= finalDate) {
+    dates.push(formatDateUtcToIso(cursor))
+    cursor.setUTCDate(cursor.getUTCDate() + 1)
+  }
+
+  return dates
+}
 
 const formatIsoToDisplayDate = (isoDate) => {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) {
+  if (!isoDatePattern.test(isoDate)) {
     return null
   }
 
@@ -233,24 +259,74 @@ app.get('/api/inventory', async (req, res) => {
     return res.status(400).json({ message: 'startDate and endDate are required.' })
   }
 
-  try {
-    const records = await InventoryMeta.find({
-      date: {
-        $gte: String(startDate),
-        $lte: String(endDate),
-      },
-    })
-      .sort({ date: 1 })
-      .lean()
+  if (!isoDatePattern.test(String(startDate)) || !isoDatePattern.test(String(endDate))) {
+    return res.status(400).json({ message: 'Dates must be in YYYY-MM-DD format.' })
+  }
 
-    return res.json(
-      records.map((record) => ({
-        date: record.date,
-        collaborators: record.collaborators,
-        notes: record.notes,
-        rows: record.rows,
-      })),
+  if (String(startDate) > String(endDate)) {
+    return res.status(400).json({ message: 'startDate cannot be later than endDate.' })
+  }
+
+  try {
+    const isoDates = getIsoDateList(String(startDate), String(endDate))
+    const displayDateByIso = Object.fromEntries(
+      isoDates.map((date) => [date, formatIsoToDisplayDate(date)]),
     )
+    const isoByDisplayDate = Object.fromEntries(
+      Object.entries(displayDateByIso)
+        .filter(([, displayDate]) => Boolean(displayDate))
+        .map(([isoDate, displayDate]) => [displayDate, isoDate]),
+    )
+    const displayDates = Object.values(displayDateByIso).filter(Boolean)
+
+    const [rawStockDocs, metaRecords] = await Promise.all([
+      mongoose.connection.db
+        .collection('stocks')
+        .find({ date: { $in: displayDates } })
+        .sort({ date: 1, particular: 1 })
+        .toArray(),
+      InventoryMeta.find({
+        date: {
+          $gte: String(startDate),
+          $lte: String(endDate),
+        },
+      })
+        .sort({ date: 1 })
+        .lean(),
+    ])
+
+    const rowsByIsoDate = new Map(isoDates.map((date) => [date, []]))
+
+    rawStockDocs.forEach((doc) => {
+      const isoDate = isoByDisplayDate[toCellValue(doc.date)]
+      if (!isoDate || !rowsByIsoDate.has(isoDate)) {
+        return
+      }
+
+      rowsByIsoDate.get(isoDate).push(mapRawStockDocToRow(doc))
+    })
+
+    const metaByDate = new Map(metaRecords.map((record) => [record.date, record]))
+    const records = isoDates
+      .map((date) => {
+        const meta = metaByDate.get(date)
+
+        return {
+          date,
+          collaborators: meta?.collaborators || [],
+          notes: meta?.notes || '',
+          rows: rowsByIsoDate.get(date) || [],
+        }
+      })
+      .filter((record) =>
+        Boolean(record.rows.length || record.collaborators.length || String(record.notes).trim()),
+      )
+
+    return res.json({
+      startDate: String(startDate),
+      endDate: String(endDate),
+      records,
+    })
   } catch (error) {
     return res.status(500).json({ message: 'Failed to load inventory list.' })
   }

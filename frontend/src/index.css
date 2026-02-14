@@ -16,13 +16,17 @@ body {
 .app-layout {
   display: grid;
   grid-template-columns: 280px 1fr;
-  min-height: 100vh;
+  height: 100vh;
 }
 
 .sidebar {
   border-right: 1px solid #e5e7eb;
   background: #6b7280;
   padding: 20px 16px;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
 }
 
 .brand {
@@ -108,6 +112,54 @@ body {
 
 .content {
   padding: 24px;
+  height: 100vh;
+  overflow-y: auto;
+}
+
+.content.overview-content {
+  overflow: hidden;
+}
+
+.content.daily-content {
+  overflow: hidden;
+}
+
+.overview-page {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.inventory-page {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.inventory-table-section {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.inventory-table-section .table-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.overview-table-section {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.overview-table-section .table-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
 }
 
 .page-title {
@@ -437,6 +489,9 @@ body {
 .grid-header-cell {
   background: #f9fafb;
   font-weight: 600;
+  position: sticky;
+  top: 0;
+  z-index: 2;
 }
 
 .centered-header-cell {

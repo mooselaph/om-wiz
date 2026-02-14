@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import * as XLSX from 'xlsx'
+import ExcelJS from 'exceljs'
 
 const menuSections = [
   { label: 'Dashboard' },
@@ -36,6 +36,38 @@ const blankWhenZeroColumns = ['Trans In', 'Spoilage', 'Usage']
 const lockedColumns = ['Particular', 'Designation', 'Category', 'UOM']
 const apiBaseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000'
 const designationFilters = ['Kitchen', 'Bar', 'Dining & Maintenance']
+const exportSheetDesignations = ['Kitchen', 'Bar', 'Dining & Maintenance']
+const exportTemplatePath = '/daily-inventory-template.xlsx'
+const exportCategoryOrderByDesignation = {
+  Kitchen: [
+    'Fruits & Vegetables',
+    'Raw Meat & Seafood',
+    'Online Purchase',
+    'Chilled Items',
+    'Dry Goods',
+  ],
+  Bar: [
+    'Local Fruits and Vegetables',
+    'Dry Goods',
+    'Local Pouring',
+    'Beer',
+    'Mixer',
+    'Premium',
+    'Champanges & Wines',
+  ],
+  'Dining & Maintenance': ['Maintenance Supplies', 'Dining Supply'],
+}
+const exportColumns = [
+  'Particular',
+  'Category',
+  'UOM',
+  'Begin Count',
+  'Trans In',
+  'Total Available',
+  'Spoilage',
+  'Usage',
+  'End Count',
+]
 
 const createInventoryRows = (rowCount = inventoryRowCount) =>
   Array.from({ length: rowCount }, () =>
@@ -158,6 +190,85 @@ const formatToFraction = (value) => {
 
 const isNumericColumn = (column) => numericColumns.includes(column)
 
+const buildOverviewRowsFromRecords = (records = [], startDate, endDate) => {
+  const totalsByItem = new Map()
+
+  records.forEach((record) => {
+    const recordDate = String(record?.date || '')
+    const rows = Array.isArray(record?.rows) ? record.rows : []
+
+    rows.forEach((row) => {
+      const particular = String(row?.Particular || '').trim()
+      const designation = String(row?.Designation || '').trim()
+      const category = String(row?.Category || '').trim()
+      const uom = String(row?.UOM || '').trim()
+
+      if (!particular && !designation && !category && !uom) {
+        return
+      }
+
+      const key = [particular, designation, category, uom].join('||')
+      const existing = totalsByItem.get(key) || {
+        Particular: particular,
+        Designation: designation,
+        Category: category,
+        UOM: uom,
+        beginCountAtStart: null,
+        beginCountFirstSeen: null,
+        endCountAtEnd: null,
+        transInTotal: 0,
+        spoilageTotal: 0,
+        usageTotal: 0,
+      }
+
+      if (existing.beginCountFirstSeen === null) {
+        existing.beginCountFirstSeen = toNumber(row?.['Begin Count'])
+      }
+
+      if (recordDate === startDate) {
+        existing.beginCountAtStart = toNumber(row?.['Begin Count'])
+      }
+
+      if (recordDate === endDate) {
+        existing.endCountAtEnd = toNumber(row?.['End Count'])
+      }
+
+      existing.transInTotal += toNumber(row?.['Trans In'])
+      existing.spoilageTotal += toNumber(row?.Spoilage)
+      existing.usageTotal += toNumber(row?.Usage)
+      totalsByItem.set(key, existing)
+    })
+  })
+
+  return Array.from(totalsByItem.values())
+    .map((item) => {
+      const beginCountValue = item.beginCountAtStart ?? item.beginCountFirstSeen ?? 0
+      const totalAvailableValue = beginCountValue + item.transInTotal
+
+      return {
+        Particular: item.Particular,
+        Designation: item.Designation,
+        Category: item.Category,
+        UOM: item.UOM,
+        'Begin Count': formatToFraction(beginCountValue),
+        'Trans In': item.transInTotal === 0 ? '' : formatToFraction(item.transInTotal),
+        'Total Available': formatToFraction(totalAvailableValue),
+        Spoilage: item.spoilageTotal === 0 ? '' : formatToFraction(item.spoilageTotal),
+        Usage: item.usageTotal === 0 ? '' : formatToFraction(item.usageTotal),
+        'End Count':
+          item.endCountAtEnd === null ? '' : formatToFraction(item.endCountAtEnd),
+      }
+    })
+    .sort((first, second) => {
+      const designationCompare = first.Designation.localeCompare(second.Designation)
+      if (designationCompare !== 0) {
+        return designationCompare
+      }
+
+      return first.Particular.localeCompare(second.Particular)
+    })
+}
+
 function App() {
   const todayIso = getDateOffsetIso(0)
   const [selectedPage, setSelectedPage] = useState('Dashboard')
@@ -173,8 +284,15 @@ function App() {
   const [isLoadingFromDb, setIsLoadingFromDb] = useState(false)
   const [isExportModalOpen, setIsExportModalOpen] = useState(false)
   const [isExporting, setIsExporting] = useState(false)
-  const [overviewStartDate, setOverviewStartDate] = useState(getDateOffsetIso(-7))
-  const [overviewEndDate, setOverviewEndDate] = useState(todayIso)
+  const [isOpeningFormExport, setIsOpeningFormExport] = useState(false)
+  const [overviewStartDate, setOverviewStartDate] = useState('')
+  const [overviewEndDate, setOverviewEndDate] = useState('')
+  const [overviewRows, setOverviewRows] = useState([])
+  const [overviewLoadedRange, setOverviewLoadedRange] = useState(null)
+  const [overviewSearch, setOverviewSearch] = useState('')
+  const [overviewDesignationFilters, setOverviewDesignationFilters] = useState(['All'])
+  const [isOverviewLoading, setIsOverviewLoading] = useState(false)
+  const [overviewError, setOverviewError] = useState('')
   const [editingCell, setEditingCell] = useState(null)
   const [editingValue, setEditingValue] = useState('')
   const [expandedMenus, setExpandedMenus] = useState({
@@ -304,6 +422,10 @@ function App() {
       return ''
     }
 
+    if (isNumericColumn(column) && String(row[column] ?? '').trim() !== '') {
+      return formatToFraction(toNumber(row[column]))
+    }
+
     if (zeroDefaultColumns.includes(column) && row[column] === '') {
       return '0'
     }
@@ -355,26 +477,158 @@ function App() {
     })
   }
 
-  const exportInventoryToXlsx = async (rows, dateValue) => {
-    const excelRows = rows.map((row) =>
-      Object.fromEntries(
-        inventoryColumns.map((column) => [
-          column,
-          computedColumns.includes(column) ? getComputedCellValue(row, column) : row[column] || '',
-        ]),
-      ),
-    )
+  const exportInventoryToXlsx = async (rows, dateValue, options = {}) => {
+    const { isOpeningForm = false } = options
+    const workbook = new ExcelJS.Workbook()
 
-    const worksheet = XLSX.utils.json_to_sheet(excelRows, {
-      header: inventoryColumns,
-      skipHeader: false,
+    try {
+      const templateResponse = await fetch(exportTemplatePath, { cache: 'no-store' })
+      if (templateResponse.ok) {
+        const templateArrayBuffer = await templateResponse.arrayBuffer()
+        await workbook.xlsx.load(templateArrayBuffer)
+      }
+    } catch (error) {
+      exportSheetDesignations.forEach((designation) => {
+        if (!workbook.getWorksheet(designation)) {
+          workbook.addWorksheet(designation)
+        }
+      })
+    }
+
+    const getExportComputedCellValue = (row, column) => {
+      const beginCount = toNumber(row['Begin Count'])
+      const transIn = toNumber(row['Trans In'])
+      const spoilage = toNumber(row['Spoilage'])
+      const usage = toNumber(row['Usage'])
+      const totalAvailable = beginCount + transIn
+
+      if (column === 'Total Available') {
+        return formatToFraction(totalAvailable)
+      }
+
+      const endCount = isOpeningForm
+        ? totalAvailable - usage
+        : totalAvailable - spoilage - usage
+
+      return formatToFraction(endCount)
+    }
+
+    const getExportCellValue = (row, column) => {
+      if (computedColumns.includes(column)) {
+        if (isOpeningForm && column === 'End Count') {
+          return ''
+        }
+
+        return getExportComputedCellValue(row, column)
+      }
+
+      if (isOpeningForm && (column === 'Spoilage' || column === 'Usage')) {
+        return ''
+      }
+
+      if (column === 'Begin Count') {
+        if (String(row[column] || '').trim() === '') {
+          return '0'
+        }
+
+        return formatToFraction(toNumber(row[column]))
+      }
+
+      if (blankWhenZeroColumns.includes(column)) {
+        const numericValue = toNumber(row[column])
+        if (numericValue === 0) {
+          return ''
+        }
+
+        return formatToFraction(numericValue)
+      }
+
+      return row[column] || ''
+    }
+
+    const dateLabel = formatIsoDateLabel(dateValue || new Date().toISOString().slice(0, 10))
+
+    exportSheetDesignations.forEach((designation) => {
+      let worksheet = workbook.getWorksheet(designation)
+
+      if (!worksheet) {
+        worksheet = workbook.addWorksheet(designation)
+      }
+
+      worksheet.getCell('G4').value = dateLabel
+
+      const categoryOrder = exportCategoryOrderByDesignation[designation] || []
+      const categoryIndexMap = new Map(
+        categoryOrder.map((category, index) => [category.toLowerCase(), index]),
+      )
+
+      const designationRows = rows
+        .filter((row) => String(row?.Designation || '').trim() === designation)
+        .filter((row) => {
+          const particular = String(row?.Particular || '').trim()
+          const category = String(row?.Category || '').trim()
+          const uom = String(row?.UOM || '').trim()
+          const beginCount = String(row?.['Begin Count'] || '').trim()
+          const transIn = String(row?.['Trans In'] || '').trim()
+          const spoilage = String(row?.Spoilage || '').trim()
+          const usage = String(row?.Usage || '').trim()
+
+          return Boolean(particular || category || uom || beginCount || transIn || spoilage || usage)
+        })
+        .sort((firstRow, secondRow) => {
+          const firstCategory = String(firstRow?.Category || '').trim().toLowerCase()
+          const secondCategory = String(secondRow?.Category || '').trim().toLowerCase()
+
+          const firstCategoryIndex = categoryIndexMap.has(firstCategory)
+            ? categoryIndexMap.get(firstCategory)
+            : Number.MAX_SAFE_INTEGER
+          const secondCategoryIndex = categoryIndexMap.has(secondCategory)
+            ? categoryIndexMap.get(secondCategory)
+            : Number.MAX_SAFE_INTEGER
+
+          if (firstCategoryIndex !== secondCategoryIndex) {
+            return firstCategoryIndex - secondCategoryIndex
+          }
+
+          const categoryCompare = firstCategory.localeCompare(secondCategory)
+          if (categoryCompare !== 0) {
+            return categoryCompare
+          }
+
+          const firstParticular = String(firstRow?.Particular || '').trim().toLowerCase()
+          const secondParticular = String(secondRow?.Particular || '').trim().toLowerCase()
+          return firstParticular.localeCompare(secondParticular)
+        })
+        .map((row) => exportColumns.map((column) => getExportCellValue(row, column)))
+
+      for (let rowIndex = 6; rowIndex <= 500; rowIndex += 1) {
+        const worksheetRow = worksheet.getRow(rowIndex)
+        for (let columnIndex = 1; columnIndex <= exportColumns.length; columnIndex += 1) {
+          worksheetRow.getCell(columnIndex).value = null
+        }
+      }
+
+      designationRows.forEach((rowValues, rowOffset) => {
+        const worksheetRow = worksheet.getRow(6 + rowOffset)
+        rowValues.forEach((cellValue, columnOffset) => {
+          const cell = worksheetRow.getCell(columnOffset + 1)
+          cell.value = cellValue
+          cell.border = {
+            top: { style: 'thin' },
+            left: { style: 'thin' },
+            bottom: { style: 'thin' },
+            right: { style: 'thin' },
+          }
+        })
+      })
     })
-
-    const workbook = XLSX.utils.book_new()
-    XLSX.utils.book_append_sheet(workbook, worksheet, 'Daily Inventory')
 
     const safeDate = dateValue || new Date().toISOString().slice(0, 10)
     const fileName = `daily-inventory-${safeDate}.xlsx`
+    const workbookArrayBuffer = await workbook.xlsx.writeBuffer()
+    const workbookBlob = new Blob([workbookArrayBuffer], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    })
 
     if (window.showSaveFilePicker) {
       try {
@@ -391,25 +645,38 @@ function App() {
         })
 
         const writable = await fileHandle.createWritable()
-        const workbookArray = XLSX.write(workbook, { type: 'array', bookType: 'xlsx' })
-        await writable.write(workbookArray)
+        await writable.write(workbookArrayBuffer)
         await writable.close()
-        return
+        return { exported: true }
       } catch (error) {
         if (error?.name === 'AbortError') {
-          return
+          return { exported: false }
         }
       }
     }
 
-    XLSX.writeFile(workbook, fileName)
+    const link = document.createElement('a')
+    const objectUrl = URL.createObjectURL(workbookBlob)
+    link.href = objectUrl
+    link.download = fileName
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+    return { exported: true }
   }
 
   const handleConfirmExport = async () => {
     setIsExporting(true)
-    await exportInventoryToXlsx(inventoryRows, inventoryDate)
+    const exportResult = await exportInventoryToXlsx(inventoryRows, inventoryDate, {
+      isOpeningForm: isOpeningFormExport,
+    })
+    if (exportResult.exported) {
+      showToast(`Exported ${formatIsoDateLabel(inventoryDate)} XLSX.`, 'success')
+    }
     setIsExporting(false)
     setIsExportModalOpen(false)
+    setIsOpeningFormExport(false)
   }
 
   const saveInventoryToDb = async () => {
@@ -467,7 +734,8 @@ function App() {
       setNotes(payload.notes || '')
       setInventoryRows(normalizeRows(payload.rows))
       if (!silent) {
-        showToast('Loaded from MongoDB.', 'success')
+        const loadedCount = Array.isArray(payload.rows) ? payload.rows.length : 0
+        showToast(`Loaded ${formatIsoDateLabel(date)} from MongoDB (${loadedCount} rows).`, 'success')
       }
     } catch (error) {
       if (!silent) {
@@ -486,11 +754,128 @@ function App() {
     loadInventoryFromDb(inventoryDate)
   }, [inventoryDate, selectedPage])
 
+  const loadOverviewFromDb = async (startDate, endDate) => {
+    setIsOverviewLoading(true)
+    setOverviewError('')
+
+    try {
+      const params = new URLSearchParams({
+        startDate,
+        endDate,
+      })
+      const response = await fetch(`${apiBaseUrl}/api/inventory?${params.toString()}`)
+
+      if (!response.ok) {
+        throw new Error('Overview load failed')
+      }
+
+      const payload = await response.json()
+      const records = Array.isArray(payload?.records) ? payload.records : []
+      const aggregatedRows = buildOverviewRowsFromRecords(records, startDate, endDate)
+      setOverviewRows(aggregatedRows)
+      setOverviewLoadedRange({
+        startDate,
+        endDate,
+        itemCount: aggregatedRows.length,
+      })
+
+      if (aggregatedRows.length === 0) {
+        setOverviewError('No inventory records found for the selected date range.')
+        showToast(
+          `Loaded ${formatIsoDateLabel(startDate)} to ${formatIsoDateLabel(endDate)} from MongoDB (0 items).`,
+          'info',
+        )
+      } else {
+        showToast(
+          `Loaded ${formatIsoDateLabel(startDate)} to ${formatIsoDateLabel(endDate)} from MongoDB (${aggregatedRows.length} items).`,
+          'success',
+        )
+      }
+    } catch (error) {
+      setOverviewRows([])
+      setOverviewLoadedRange(null)
+      setOverviewError('Failed to load overview data from MongoDB.')
+    } finally {
+      setIsOverviewLoading(false)
+    }
+  }
+
+  const handleOverviewLoad = () => {
+    if (!overviewStartDate || !overviewEndDate) {
+      return
+    }
+
+    loadOverviewFromDb(overviewStartDate, overviewEndDate)
+  }
+
+  const getOverviewDisplayCellValue = (row, column) => {
+    if (column === 'Total Available') {
+      const beginCount = toNumber(row['Begin Count'])
+      const transIn = toNumber(row['Trans In'])
+      return formatToFraction(beginCount + transIn)
+    }
+
+    if (blankWhenZeroColumns.includes(column) && toNumber(row[column]) === 0) {
+      return ''
+    }
+
+    if (column === 'Begin Count' && row[column] === '') {
+      return '0'
+    }
+
+    if (column === 'Total Available' && row[column] === '') {
+      return '0'
+    }
+
+    return row[column]
+  }
+
+  const getOverviewFilteredRows = (rows) => {
+    const query = overviewSearch.trim().toLowerCase()
+    const selectedDesignations = overviewDesignationFilters.includes('All')
+      ? []
+      : overviewDesignationFilters
+
+    return rows.filter((row) => {
+      const designation = String(row?.Designation || '').trim()
+      const matchesDesignation =
+        selectedDesignations.length === 0 || selectedDesignations.includes(designation)
+
+      if (!matchesDesignation) {
+        return false
+      }
+
+      if (!query) {
+        return true
+      }
+
+      const particular = String(row?.Particular || '').toLowerCase()
+      const category = String(row?.Category || '').toLowerCase()
+      return particular.includes(query) || category.includes(query)
+    })
+  }
+
+  const handleOverviewDesignationFilterToggle = (filterLabel) => {
+    if (filterLabel === 'All') {
+      setOverviewDesignationFilters(['All'])
+      return
+    }
+
+    setOverviewDesignationFilters((prev) => {
+      const withoutAll = prev.filter((item) => item !== 'All')
+      const next = withoutAll.includes(filterLabel)
+        ? withoutAll.filter((item) => item !== filterLabel)
+        : [...withoutAll, filterLabel]
+
+      return next.length > 0 ? next : ['All']
+    })
+  }
+
   const renderInventoryView = ({ title, dateLabel, rows, collaborators, notesValue, readOnly, showDatePicker }) => {
     const filteredRowEntries = getFilteredRowEntries(rows)
 
     return (
-      <>
+      <div className="inventory-page">
         <h1 className="page-title">{title}</h1>
 
         {showDatePicker && (
@@ -628,7 +1013,10 @@ function App() {
               <button
                 type="button"
                 className="export-button"
-                onClick={() => setIsExportModalOpen(true)}
+                onClick={() => {
+                  setIsOpeningFormExport(false)
+                  setIsExportModalOpen(true)
+                }}
                 disabled={isLoadingFromDb}
               >
                 Export XLSX
@@ -637,7 +1025,7 @@ function App() {
           )}
         </div>
 
-        <section className="panel-section">
+        <section className="panel-section inventory-table-section">
           <div className="section-header-row">
             <h2 className="section-title">Inventory Table</h2>
             <div className="section-actions">
@@ -743,7 +1131,7 @@ function App() {
             </div>
           </div>
         </section>
-      </>
+      </div>
     )
   }
 
@@ -761,8 +1149,10 @@ function App() {
     }
 
     if (selectedPage === 'Overview') {
+      const filteredOverviewRows = getOverviewFilteredRows(overviewRows)
+
       return (
-        <>
+        <div className="overview-page">
           <h1 className="page-title">Overview</h1>
 
           <section className="panel-section overview-range-section">
@@ -800,8 +1190,11 @@ function App() {
                     type="date"
                     className="overview-date-native"
                     value={overviewStartDate}
-                    max={overviewEndDate}
-                    onChange={(event) => setOverviewStartDate(event.target.value)}
+                    max={overviewEndDate || todayIso}
+                    onChange={(event) => {
+                      setOverviewStartDate(event.target.value)
+                      setOverviewError('')
+                    }}
                   />
                 </div>
               </label>
@@ -839,19 +1232,82 @@ function App() {
                     type="date"
                     className="overview-date-native"
                     value={overviewEndDate}
-                    min={overviewStartDate}
+                    min={overviewStartDate || undefined}
                     max={todayIso}
-                    onChange={(event) => setOverviewEndDate(event.target.value)}
+                    onChange={(event) => {
+                      setOverviewEndDate(event.target.value)
+                      setOverviewError('')
+                    }}
                   />
                 </div>
               </label>
             </div>
+            {overviewStartDate && overviewEndDate && (
+              <button
+                type="button"
+                className="db-button"
+                onClick={handleOverviewLoad}
+                disabled={isOverviewLoading}
+              >
+                {isOverviewLoading ? 'Loading...' : 'Load Data'}
+              </button>
+            )}
           </section>
 
-          <section className="panel-section">
+          <section className="panel-section overview-table-section">
             <div className="section-header-row">
               <h2 className="section-title">Inventory Table</h2>
+              <div className="section-actions">
+                <div className="search-control">
+                  <input
+                    type="text"
+                    className="inventory-search"
+                    placeholder="Search Particular or Category"
+                    value={overviewSearch}
+                    onChange={(event) => setOverviewSearch(event.target.value)}
+                  />
+                  {overviewSearch && (
+                    <button
+                      type="button"
+                      className="search-clear-button"
+                      aria-label="Reset overview search"
+                      onClick={() => setOverviewSearch('')}
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+
+                <div className="designation-filters">
+                  <label className="filter-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={overviewDesignationFilters.includes('All')}
+                      onChange={() => handleOverviewDesignationFilterToggle('All')}
+                    />
+                    <span>All</span>
+                  </label>
+
+                  {designationFilters.map((filterLabel) => (
+                    <label key={filterLabel} className="filter-checkbox">
+                      <input
+                        type="checkbox"
+                        checked={overviewDesignationFilters.includes(filterLabel)}
+                        onChange={() => handleOverviewDesignationFilterToggle(filterLabel)}
+                      />
+                      <span>{filterLabel}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
             </div>
+            {overviewLoadedRange && !isOverviewLoading && (
+              <p className="page-status">
+                Loaded data: {formatIsoDateLabel(overviewLoadedRange.startDate)} to {formatIsoDateLabel(overviewLoadedRange.endDate)} ({overviewLoadedRange.itemCount} items)
+              </p>
+            )}
+            {isOverviewLoading && <p className="page-status">Loading overview...</p>}
+            {!isOverviewLoading && overviewError && <p className="page-status">{overviewError}</p>}
             <div className="table-wrap">
               <div className="inventory-grid">
                 {inventoryColumns.map((column) => (
@@ -860,25 +1316,42 @@ function App() {
                   </div>
                 ))}
 
-                {Array.from({ length: inventoryRowCount }).map((_, rowIndex) =>
-                  inventoryColumns.map((column, columnIndex) => {
-                    const isComputedColumn = computedColumns.includes(column)
-                    const isCenteredValueColumn = columnIndex >= 4
+                {!isOverviewLoading && filteredOverviewRows.length > 0
+                  ? filteredOverviewRows.map((row, rowIndex) =>
+                    inventoryColumns.map((column, columnIndex) => {
+                      const isComputedColumn = computedColumns.includes(column)
+                      const isCenteredValueColumn = columnIndex >= 4
+                      const cellValue = getOverviewDisplayCellValue(row, column)
 
-                    return (
-                      <div
-                        key={`overview-row-${rowIndex}-${column}`}
-                        className={`grid-body-cell ${isComputedColumn ? 'computed-cell' : ''} ${isCenteredValueColumn ? 'centered-value-cell' : ''} read-only-cell`}
-                      >
-                        <span className="grid-cell-text" />
-                      </div>
-                    )
-                  }),
-                )}
+                      return (
+                        <div
+                          key={`overview-row-${rowIndex}-${column}`}
+                          className={`grid-body-cell ${isComputedColumn ? 'computed-cell' : ''} ${isCenteredValueColumn ? 'centered-value-cell' : ''} read-only-cell`}
+                        >
+                          <span className="grid-cell-text">{cellValue}</span>
+                        </div>
+                      )
+                    }),
+                  )
+                  : Array.from({ length: inventoryRowCount }).map((_, rowIndex) =>
+                    inventoryColumns.map((column, columnIndex) => {
+                      const isComputedColumn = computedColumns.includes(column)
+                      const isCenteredValueColumn = columnIndex >= 4
+
+                      return (
+                        <div
+                          key={`overview-row-${rowIndex}-${column}`}
+                          className={`grid-body-cell ${isComputedColumn ? 'computed-cell' : ''} ${isCenteredValueColumn ? 'centered-value-cell' : ''} read-only-cell`}
+                        >
+                          <span className="grid-cell-text" />
+                        </div>
+                      )
+                    }),
+                  )}
               </div>
             </div>
           </section>
-        </>
+        </div>
       )
     }
 
@@ -937,7 +1410,7 @@ function App() {
           </ul>
         </nav>
       </aside>
-      <main className="content">{renderPageContent()}</main>
+      <main className={`content ${selectedPage === 'Overview' ? 'overview-content' : ''} ${selectedPage === 'Daily Inventory' ? 'daily-content' : ''}`}>{renderPageContent()}</main>
 
       {toast && <div className={`toast-message ${toast.type}`}>{toast.message}</div>}
 
@@ -948,6 +1421,16 @@ function App() {
               Confirm Export
             </h3>
             <p className="modal-text">Export Daily Inventory to XLSX?</p>
+            {inventoryDate === todayIso && (
+              <label className="filter-checkbox">
+                <input
+                  type="checkbox"
+                  checked={isOpeningFormExport}
+                  onChange={(event) => setIsOpeningFormExport(event.target.checked)}
+                />
+                <span>Opening form (exclude spoilage from End Count)</span>
+              </label>
+            )}
             <div className="modal-actions">
               <button
                 type="button"
